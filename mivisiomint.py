@@ -110,6 +110,8 @@ PROTECT_FACES = (
     "clothing, accessories) unless the instruction explicitly asks for it.\n"
     "3. Scene: keep the same composition, framing, camera angle, poses, body proportions, clothing, "
     "lighting, colors and background.\n"
+    "4. Framing: keep the exact same crop and aspect ratio, with every person in the same position and "
+    "at the same size. Do not crop, zoom, extend the canvas, add floor or ceiling, re-center or stretch.\n"
     "Change only what the instruction requests; everything else must look exactly like the original photo.")
 
 # se añade al prompt cuando está activado «Salida UHD muy nítida»
@@ -388,11 +390,98 @@ def _detect_faces(rgb):
             for f in faces if f[2] * f[3] >= 0.3 * med]
 
 
+def _align_to_result(orig_rgb, res_rgb):
+    """Transformación afín (2x3) de coordenadas de la original a las del resultado.
+    La IA a veces reencuadra: recorta, hace zoom, amplía el lienzo o cambia la proporción.
+    Se estima con puntos SIFT del decorado; si no es fiable, se asume el mismo encuadre."""
+    import cv2
+    import numpy as np
+    (oh, ow), (rh, rw) = orig_rgb.shape[:2], res_rgb.shape[:2]
+    plain = np.array([[rw / ow, 0, 0], [0, rh / oh, 0]], np.float64)
+    try:
+        def prep(a):
+            s = min(1.0, 1600 / max(a.shape[:2]))
+            g = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+            return (cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else g), s
+        (go, so), (gr, sr) = prep(orig_rgb), prep(res_rgb)
+        sift = cv2.SIFT_create(4000)
+        ko, do = sift.detectAndCompute(go, None)
+        kr, dr = sift.detectAndCompute(gr, None)
+        if do is None or dr is None or len(ko) < 30 or len(kr) < 30:
+            return plain, False
+        pairs = cv2.BFMatcher().knnMatch(do, dr, k=2)
+        good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+        if len(good) < 30:
+            return plain, False
+        po = np.float32([ko[g.queryIdx].pt for g in good]) / so
+        pr = np.float32([kr[g.trainIdx].pt for g in good]) / sr
+        A, inl = cv2.estimateAffine2D(po, pr, method=cv2.RANSAC, ransacReprojThreshold=4.0 / sr,
+                                      maxIters=5000, confidence=0.995)
+        if A is None or inl.sum() < max(25, 0.25 * len(good)):
+            return plain, False
+        sx, sy = np.hypot(*A[:, 0]), np.hypot(*A[:, 1])
+        shear = abs(A[:, 0] @ A[:, 1]) / (sx * sy)
+        if not (0.2 < sx < 8 and 0.2 < sy < 8 and 0.75 < sx / sy < 1.33 and shear < 0.1):
+            return plain, False  # transformación absurda: mejor no usarla
+        return A, True
+    except Exception:
+        return plain, False
+
+
+def _refine_face(o_gray, r_gray, T, box, face_ellipse):
+    """Ajusta con precisión (ECC) la transformación T (original -> resultado, 2x3) de UNA cara,
+    porque la IA suele mover o reescalar un poco a cada persona por separado.
+    Devuelve (T ajustada, parecido 0..1 entre la cara original alineada y la del resultado)."""
+    import cv2
+    import numpy as np
+    x0, y0, x1, y1 = box
+    tmpl = r_gray[y0:y1, x0:x1]
+    off = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
+
+    def to_local_inv(T2):  # píxel del recorte del resultado -> píxel de la original
+        return (np.linalg.inv(np.vstack([T2, (0, 0, 1)])) @ off)[:2]
+
+    emask = np.zeros(tmpl.shape, np.uint8)  # solo el interior de la cara (no pelo ni fondo)
+    (cx, cy), (ax, ay) = face_ellipse
+    cv2.ellipse(emask, (int(cx - x0), int(cy - y0)), (int(ax), int(ay)), 0, 0, 360, 255, -1)
+
+    def score(W):
+        warped = cv2.warpAffine(o_gray, W.astype(np.float32), tmpl.shape[::-1],
+                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        a = warped[emask > 0].astype(np.float32)
+        b = tmpl[emask > 0].astype(np.float32)
+        a, b = a - a.mean(), b - b.mean()
+        return float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+
+    W0 = to_local_inv(T)
+    best_W, best_s = W0, score(W0)
+    try:
+        W = W0.astype(np.float32)
+        crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5)
+        _, W = cv2.findTransformECC(tmpl.astype(np.float32), o_gray.astype(np.float32), W,
+                                    cv2.MOTION_AFFINE, crit, None, 5)
+        W = W.astype(np.float64)
+        # no aceptar saltos absurdos (la ECC puede «engancharse» a otra cosa)
+        s0 = math.sqrt(abs(np.linalg.det(W0[:, :2])))
+        s1 = math.sqrt(abs(np.linalg.det(W[:, :2])))
+        moved = np.hypot(*(W[:, 2] - W0[:, 2])) / s0
+        if 0.85 < s1 / s0 < 1.18 and moved < 0.25 * (x1 - x0):
+            s = score(W)
+            if s > best_s:
+                best_W, best_s = W, s
+    except cv2.error:
+        pass
+    Ti = np.vstack([best_W, (0, 0, 1)])  # recorte -> original
+    T_new = (off @ np.linalg.inv(Ti))[:2]  # original -> resultado
+    return T_new, best_s
+
+
 def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
     """Pega las caras de la foto original sobre el resultado (bordes difuminados, color igualado).
-    Con sharpen=True, si el resultado es más grande que la original, cada cara se amplía con
-    Real-ESRGAN (nítida, sin cambiar rasgos) en vez de un simple reescalado.
-    Devuelve (imagen, nº de caras restauradas)."""
+    Si la IA reencuadró la foto (recorte, zoom, lienzo ampliado, otra proporción), la original se
+    alinea primero con el resultado. Con sharpen=True, si el resultado es más grande que la
+    original, cada cara se amplía con Real-ESRGAN (nítida, sin cambiar rasgos).
+    Devuelve (imagen, nº de caras restauradas, nº de caras detectadas en la original)."""
     import cv2
     import numpy as np
     o0 = Image.open(orig_path)
@@ -400,47 +489,77 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
     o0 = o0.convert("RGB")
     has_alpha = result.mode in ("RGBA", "LA", "P")
     r = result.convert("RGBA")
-    if r.width >= o0.width:  # trabajar a la resolución del resultado para no perder calidad UHD
-        o = o0.resize(r.size, Image.LANCZOS)
-    else:
-        o, r = o0, r.resize(o0.size, Image.LANCZOS)
-    k_nat = o0.width / o.width  # factor a coordenadas de la original
-    on = np.asarray(o).astype(np.float32)
+    if r.width < o0.width:  # resultado más pequeño: trabajar a la resolución de la original
+        f = o0.width / r.width  # (escala uniforme: nunca deformar el resultado)
+        r = r.resize((o0.width, round(r.height * f)), Image.LANCZOS)
+    o0n = np.asarray(o0)
+    rgb_r = np.asarray(r.convert("RGB"))
+    A, _ = _align_to_result(o0n, rgb_r)  # encuadre general (solo como punto de partida)
     rn = np.asarray(r).astype(np.float32).copy()
-    og = cv2.cvtColor(np.asarray(o), cv2.COLOR_RGB2GRAY)
-    rg = cv2.cvtColor(np.asarray(r.convert("RGB")), cv2.COLOR_RGB2GRAY)
-    H, W = og.shape
+    og = cv2.cvtColor(o0n, cv2.COLOR_RGB2GRAY)
+    rg = cv2.cvtColor(rgb_r, cv2.COLOR_RGB2GRAY)
+    H, W = rg.shape
+    found = _detect_faces(o0n)
+    found_r = _detect_faces(rgb_r) if found else []
     jobs = []
-    for (x, y, bw, bh, marks) in _detect_faces(np.asarray(o0)):
-        x, y, bw, bh = x / k_nat, y / k_nat, bw / k_nat, bh / k_nat
-        eyes = [(ex / k_nat, ey / k_nat) for ex, ey in marks]  # 5 puntos: ojos, nariz, comisuras
+    for (fx, fy, fw, fh, marks) in found:
+        src_pts = np.array(marks, np.float64)  # 5 puntos: ojos, nariz, comisuras
+        T = A
+        guess = (A[:, :2] @ src_pts.T).T + A[:, 2]
+        # la misma cara en el resultado: alinear por sus 5 puntos (la IA mueve a cada persona aparte)
+        if found_r:
+            g = min(found_r, key=lambda q: np.linalg.norm(np.mean(q[4], 0) - guess.mean(0)))
+            if np.linalg.norm(np.mean(g[4], 0) - guess.mean(0)) < 0.6 * g[2]:
+                S, _ = cv2.estimateAffinePartial2D(src_pts, np.array(g[4], np.float64), method=cv2.LMEDS)
+                if S is not None and 0.6 < math.sqrt(abs(np.linalg.det(S[:, :2])) /
+                                                     abs(np.linalg.det(A[:, :2]))) < 1.6:
+                    T = S
+
+        def tr(pts, T=T):
+            return (T[:, :2] @ np.asarray(pts, np.float64).T).T + T[:, 2]
+        corners = tr([(fx, fy), (fx + fw, fy), (fx, fy + fh), (fx + fw, fy + fh)])
+        x, y = corners.min(0)
+        bw, bh = corners.max(0) - corners.min(0)
         m = 0.35
         x0, y0 = int(max(0, x - bw * m)), int(max(0, y - bh * m))
         x1, y1 = int(min(W, x + bw * (1 + m))), int(min(H, y + bh * (1 + m)))
-        if x1 - x0 < 8 or y1 - y0 < 8:
+        if x1 - x0 < 16 or y1 - y0 < 16:
             continue
-        # la IA puede desplazar la cara unos píxeles: la buscamos alrededor
-        sr = int(max(bw, bh) * 0.15) + 4
-        sx0, sy0, sx1, sy1 = max(0, x0 - sr), max(0, y0 - sr), min(W, x1 + sr), min(H, y1 + sr)
-        res = cv2.matchTemplate(rg[sy0:sy1, sx0:sx1], og[y0:y1, x0:x1], cv2.TM_CCOEFF_NORMED)
-        _, score, _, loc = cv2.minMaxLoc(res)
-        if score < 0.55:
-            # la IA movió/reencuadró esta cara: pegarla crearía una cara doble o fuera de sitio
+        ell = ((x + bw / 2, y + bh * 0.55), (bw * 0.42, bh * 0.45))
+        T, score = _refine_face(og, rg, T, (x0, y0, x1, y1), ell)
+        if score < 0.5:
+            # la IA redibujó/movió demasiado esta cara: pegarla crearía una cara doble
             continue
-        dx, dy = sx0 + loc[0] - x0, sy0 + loc[1] - y0
-        eyes_local = [(ex - x0, ey - y0) for ex, ey in eyes]
-        jobs.append((x0, y0, x1, y1, x0 + dx, y0 + dy, eyes_local, bw))
+        eyes_local = [(ex - x0, ey - y0) for ex, ey in tr(marks, T)]
+        jobs.append((x0, y0, x1, y1, T, eyes_local, bw, score))
 
-    patches = [on[j[1]:j[3], j[0]:j[2]].copy() for j in jobs]
-    if sharpen and jobs and k_nat < 0.95 and esrgan_available():
-        crops = [o0.crop((round(j[0] * k_nat), round(j[1] * k_nat), round(j[2] * k_nat), round(j[3] * k_nat)))
-                 for j in jobs]
-        ups = esrgan_batch(crops)
-        patches = [np.asarray(u.resize((j[2] - j[0], j[3] - j[1]), Image.LANCZOS)).astype(np.float32)
-                   for u, j in zip(ups, jobs)]
+    def local(T, x0, y0):  # original -> píxel del recorte en el resultado
+        return np.hstack([T[:, :2], (T[:, 2] - (x0, y0))[:, None]])
+    patches = [cv2.warpAffine(o0n, local(j[4], j[0], j[1]), (j[2] - j[0], j[3] - j[1]),
+                              flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+               for j in jobs]
+    big = [i for i, j in enumerate(jobs) if math.sqrt(abs(np.linalg.det(j[4][:, :2]))) > 1.05]
+    if sharpen and big and esrgan_available():
+        boxes = []
+        for i in big:  # zona de la original que cubre cada recorte (con 2 px de margen)
+            x0, y0, x1, y1, T = jobs[i][:5]
+            Ti = np.linalg.inv(np.vstack([T, (0, 0, 1)]))[:2]
+            pts = (Ti[:, :2] @ np.array([(x0, y0), (x1, y0), (x0, y1), (x1, y1)], float).T).T + Ti[:, 2]
+            cx0, cy0 = np.maximum(np.floor(pts.min(0)) - 2, 0).astype(int)
+            cx1, cy1 = np.minimum(np.ceil(pts.max(0)) + 2, (o0.width, o0.height)).astype(int)
+            boxes.append((cx0, cy0, cx1, cy1))
+        ups = esrgan_batch([o0.crop(b) for b in boxes])
+        for i, u, b in zip(big, ups, boxes):
+            x0, y0, x1, y1, T = jobs[i][:5]
+            # píxel del recorte x4 -> píxel del parche en el resultado
+            fx, fy = u.width / (b[2] - b[0]), u.height / (b[3] - b[1])
+            M = np.hstack([T[:, :2] / (fx, fy), (T[:, :2] @ (b[0], b[1]) + T[:, 2] - (x0, y0))[:, None]])
+            patches[i] = cv2.warpAffine(np.asarray(u), M, (x1 - x0, y1 - y0), flags=cv2.INTER_LANCZOS4,
+                                        borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
 
-    for (x0, y0, x1, y1, tx0, ty0, eyes_local, face_w), patch in zip(jobs, patches):
+    for (x0, y0, x1, y1, _, eyes_local, face_w, score), patch in zip(jobs, patches):
         pw, ph = x1 - x0, y1 - y0
+        tx0, ty0 = x0, y0
         target = rn[ty0:ty0 + ph, tx0:tx0 + pw, :3]
         raw_patch = patch.copy()  # sin igualar color: para detectar marcas superpuestas
         for ch in range(3):  # igualar brillo/color al resultado sin tocar la geometría
@@ -451,7 +570,9 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
         cv2.ellipse(mask, (pw // 2, ph // 2), (int(pw * 0.38), int(ph * 0.45)), 0, 0, 360, 1.0, -1)
         kb = int(max(pw, ph) * 0.12) | 1
         mask = cv2.GaussianBlur(mask, (kb, kb), 0)
-        if keep_ai_fixes:
+        # si la cara de la IA no coincide bien con la original, mezclar ambas dejaría rasgos dobles:
+        # entonces la cara queda 100 % original
+        if keep_ai_fixes and score >= 0.8:
             # Trazos finos y claros que hay en la original pero no en el resultado (marcas
             # superpuestas, motas): ahí se conserva la corrección de la IA. Los rasgos (ojos,
             # boca, forma de la cara) son formas grandes y se siguen tomando de la original.
@@ -482,7 +603,9 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
                 # demasiados «trazos»: no es una marca fina sino que la imagen cambió mucho;
                 # mejor no tocar nada que estropear la cara
                 strokes = strokes * 0
-            # zona protegida: ojos/gafas y centro de la cara (ojos-nariz-boca)
+            # Rasgos (ojos/gafas, nariz, boca): SIEMPRE de la original, sin retoques. Antes aquí se
+            # «rellenaba» con cv2.inpaint y, si confundía el marco de unas gafas o los dientes con un
+            # trazo de la marca, los borraba y dejaba manchas o bordes dobles.
             protect = np.zeros((ph, pw), np.uint8)
             for ex, ey in eyes_local[:2]:
                 cv2.ellipse(protect, (int(ex), int(ey + face_w * 0.05)),
@@ -493,17 +616,11 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
                 eye_y, mouth_y = pts[:2, 1].mean(), pts[3:, 1].mean()
                 ry = max(face_w * 0.2, (mouth_y - eye_y) * 0.95)
                 cv2.ellipse(protect, (int(cx), int(cy)), (int(face_w * 0.42), int(ry)), 0, 0, 360, 1, -1)
-            inner = strokes & protect
-            if inner.any():
-                # en el centro de la cara NO se usa la versión de la IA: se rellenan solo los
-                # píxeles del trazo a partir de la propia piel original (rasgos intactos)
-                inner = cv2.dilate(inner, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-                patch = cv2.inpaint(np.clip(patch, 0, 255).astype(np.uint8), inner * 255, 4,
-                                    cv2.INPAINT_TELEA).astype(np.float32)
-            # fuera del centro (frente alta, pelo, orejas, contorno): se usa la versión limpia de la IA
+            # fuera de los rasgos (frente, mejillas, pelo, orejas): en los píxeles del trazo se usa
+            # la versión limpia de la IA (la cara está alineada con precisión, así que encaja)
             fix = strokes & (1 - protect)
-            fix = cv2.dilate(fix, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))).astype(np.float32)
-            fix = cv2.GaussianBlur(fix, (0, 0), 1.5)
+            fix = cv2.dilate(fix, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))).astype(np.float32)
+            fix = cv2.GaussianBlur(fix, (0, 0), 1.2)
             mask = mask * (1 - np.clip(fix * 1.3, 0, 1))
         mask = mask[..., None]
         rn[ty0:ty0 + ph, tx0:tx0 + pw, :3] = target * (1 - mask) + np.clip(patch, 0, 255) * mask
@@ -511,7 +628,7 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
             a = rn[ty0:ty0 + ph, tx0:tx0 + pw, 3:]
             rn[ty0:ty0 + ph, tx0:tx0 + pw, 3:] = np.maximum(a, mask * 255)
     out = Image.fromarray(np.clip(rn, 0, 255).astype(np.uint8), "RGBA")
-    return (out if has_alpha else out.convert("RGB")), len(jobs)
+    return (out if has_alpha else out.convert("RGB")), len(jobs), len(found)
 
 
 # ----------------------------------------------------------------- corrección por zonas
@@ -1460,8 +1577,12 @@ class App(tk.Tk):
                 if o["restore"]:
                     self.after(0, self.set_task_status, idx, "Procesando…", "Rostros…")
                     try:
-                        img, n = restore_faces(t.path, img, sharpen=o["esrgan"])
+                        img, n, nf = restore_faces(t.path, img, sharpen=o["esrgan"])
                         label = f"Hecho · {n} rostro{'s' if n != 1 else ''}"
+                        if n < nf:  # que se vea cuando la IA cambió caras que no se pudieron recuperar
+                            label = f"Hecho · {n} de {nf} rostros"
+                            errors.append(f"{t.path.name}: solo se restauraron {n} de {nf} rostros "
+                                          "(la IA movió o redibujó demasiado a esas personas).")
                     except Exception as e:
                         errors.append(f"{t.path.name}: no se pudieron restaurar los rostros ({e})")
                 if o["size"] == "max":
@@ -1483,7 +1604,12 @@ class App(tk.Tk):
                 else:  # «Tamaño original»: mismas dimensiones que la foto de entrada
                     with Image.open(t.path) as src:
                         if img.size != src.size:
-                            img = img.resize(src.size, Image.LANCZOS)
+                            if abs(img.width / img.height - src.width / src.height) < 0.01:
+                                img = img.resize(src.size, Image.LANCZOS)
+                            else:  # la IA cambió la proporción: no estirar a la gente
+                                s = max(src.size) / max(img.size)
+                                img = img.resize((round(img.width * s), round(img.height * s)),
+                                                 Image.LANCZOS)
                 out = o["out_dir"] / f"{t.path.stem}_ia_{time.strftime('%Y%m%d_%H%M%S')}{o['fmt'][1]}"
                 save_image(img, out, o["quality"])
                 t.result = out
