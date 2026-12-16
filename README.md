@@ -6,6 +6,16 @@ adds local GPU sharpening with Real-ESRGAN.
 
 > Use it only with images you own or have the rights to edit.
 
+## Example
+
+![Before and after removing a watermark](docs/example-before-after.jpg)
+
+*Remove watermark* preset with OpenAI, processed twice (*Reprocess result*).
+
+When a watermark crosses a face, *Restore original faces* also brings back the mark on that
+face, because it pastes the original face. A second pass removes it, but then the AI redraws the
+face and it may change slightly (compare the smile).
+
 ## Features
 
 - **Batch AI editing** with combinable presets (remove watermark, enhance, upscale, artistic,
@@ -143,3 +153,5 @@ repository or in the builds.
 - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause), ncnn-vulkan version.
 - [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT), via OpenCV.
 - Pillow, OpenCV, NumPy, Requests, PyInstaller.
+- Example photo: [U.S. Department of Agriculture](https://commons.wikimedia.org/wiki/File:Mallory_mcdevitt1_-_Flickr_-_USDAgov.jpg)
+  (public domain), with a sample watermark added for the demo.
