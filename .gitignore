@@ -1,0 +1,23 @@
+# --- NUNCA subir: contiene la clave de API ---
+config.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Binarios de terceros (los descargan los scripts de compilación)
+realesrgan/
+packaging/realesrgan-mac/
+
+# Salidas de compilación
+build/
+dist/
+dist-mac/
+*.zip
+
+# Otros
+selftest.txt
+.DS_Store
+Thumbs.db
