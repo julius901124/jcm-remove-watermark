@@ -632,8 +632,12 @@ def restore_faces(orig_path, result, sharpen=False, keep_ai_fixes=True):
 
 
 # ----------------------------------------------------------------- corrección por zonas
-ZONE_PROMPT = ("Clean up the selected area: remove the unwanted marks or objects there and reconstruct it "
-               "naturally so it matches the surrounding texture, pattern, lighting and colors.")
+ZONE_PROMPT = ("This is a crop of a photo. In the masked area, remove the unwanted marks (watermark text or "
+               "logos, stamps, scratches, dust, spots or stray objects) and rebuild what was underneath. "
+               "Continue the edges, lines and patterns that pass through the area, and match the surrounding "
+               "texture, grain, sharpness, focus, perspective, lighting and colors so the repair is invisible. "
+               "If part of a face, hair, skin or clothing is under the marks, keep its original shape and "
+               "details. Do not add new objects, text or patterns, and do not blur or smudge the area.")
 
 
 def _zone_box(bbox, size):
